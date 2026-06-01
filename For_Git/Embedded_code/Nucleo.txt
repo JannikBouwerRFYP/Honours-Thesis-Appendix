@@ -1,0 +1,587 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+#define UART_FRAME_START         0xAA
+#define UART_FRAME_END           0x55
+
+#define STEP_EDGE_PERIOD_US      200U
+#define BUTTON_DEBOUNCE_MS       200U
+
+#define DIR_LEFT_LEVEL           GPIO_PIN_SET
+#define DIR_RIGHT_LEVEL          GPIO_PIN_RESET
+
+#define STBY_ENABLE_LEVEL        GPIO_PIN_SET
+#define STBY_DISABLE_LEVEL       GPIO_PIN_RESET
+
+#define MOTOR_CMD_FOR_SYSTEM_CW    MOTION_RIGHT
+#define MOTOR_CMD_FOR_SYSTEM_CCW   MOTION_LEFT
+#define MOTOR_CMD_FOR_SYSTEM_LEFT  MOTION_RIGHT
+#define MOTOR_CMD_FOR_SYSTEM_RIGHT MOTION_LEFT
+
+#define SEARCH_STEP_EDGE_PERIOD_US   180U
+#define LOCK_STEP_EDGE_PERIOD_US     300U
+#define RESET_FRAME_REPEATS          5U
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+UART_HandleTypeDef huart2;
+
+/* USER CODE BEGIN PV */
+typedef enum
+{
+    MOTION_STOP = 0,
+    MOTION_LEFT,
+    MOTION_RIGHT,
+    MOTION_SEARCH_CW,
+    MOTION_SEARCH_CCW
+} MotionCommand;
+
+typedef enum
+{
+    RX_WAIT_START = 0,
+    RX_WAIT_CMD,
+    RX_WAIT_END
+} RxParseState;
+
+volatile uint8_t abort_event = 0;
+volatile uint32_t last_button_irq_ms = 0;
+
+MotionCommand current_motion = MOTION_STOP;
+
+RxParseState rx_state = RX_WAIT_START;
+uint8_t rx_cmd = 0;
+uint8_t rx_byte = 0;
+
+uint32_t last_step_toggle_ms = 0;
+uint8_t step_pin_state = 0;
+
+int32_t current_step = 0;
+
+uint8_t debug_last_cmd = 0;
+uint32_t next_step_edge_cycles = 0;
+
+uint8_t last_applied_cmd = 0;
+uint8_t last_applied_motion_cmd = 0;
+
+uint32_t current_step_period_cycles = 0;
+
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
+/* USER CODE BEGIN PFP */
+static void Driver_Enable(void);
+static void Driver_Disable(void);
+static void Motor_Stop(void);
+static void Motor_SetDirection(MotionCommand cmd);
+static void Motor_SetCommand(MotionCommand cmd);
+static void Motor_Update(void);
+
+static void Uart_ProcessByte(uint8_t b);
+static void Uart_PollRx(void);
+static void ProcessCommandByte(uint8_t cmd);
+
+static void DebugLed_Update(void);
+static inline uint32_t UsToCycles(uint32_t us);
+
+static void SendCommandFrame(uint8_t cmd);
+static void HardResetSystem(void);
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+
+static void SendCommandFrame(uint8_t cmd)
+{
+    uint8_t frame[3];
+    frame[0] = UART_FRAME_START;
+    frame[1] = cmd;
+    frame[2] = UART_FRAME_END;
+
+    HAL_UART_Transmit(&huart2, frame, 3, 10);
+}
+
+static void HardResetSystem(void)
+{
+    Motor_Stop();
+    rx_state = RX_WAIT_START;
+    debug_last_cmd = 0;
+    last_applied_motion_cmd = 0;
+    step_pin_state = 0;
+    current_step = 0;
+    current_step_period_cycles = 0;
+
+    for (uint32_t i = 0; i < RESET_FRAME_REPEATS; i++)
+    {
+        SendCommandFrame('X');
+        HAL_Delay(5);
+    }
+}
+
+static inline uint32_t UsToCycles(uint32_t us)
+{
+    return us * (SystemCoreClock / 1000000U);
+}
+
+static void DebugLed_Update(void)
+{
+    uint32_t t = HAL_GetTick() % 1000U;
+
+    switch (debug_last_cmd)
+    {
+    case 'L':
+        if (t < 120U)
+            HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET);
+        else
+            HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+        break;
+
+    case 'R':
+        if ((t < 100U) || (t >= 220U && t < 320U))
+            HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET);
+        else
+            HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+        break;
+
+    case 'S':
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET);
+        break;
+
+    default:
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+        break;
+    }
+}
+
+static void DelayUs(uint32_t us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t ticks = us * (SystemCoreClock / 1000000U);
+
+    while ((DWT->CYCCNT - start) < ticks)
+    {
+    }
+}
+
+static void Driver_Enable(void)
+{
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_9, STBY_ENABLE_LEVEL);
+}
+
+static void Driver_Disable(void)
+{
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_9, STBY_DISABLE_LEVEL);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+    step_pin_state = 0;
+}
+
+static void Motor_Stop(void)
+{
+    current_motion = MOTION_STOP;
+    Driver_Disable();
+}
+
+static void Motor_SetDirection(MotionCommand cmd)
+{
+    if (cmd == MOTION_LEFT)
+    {
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, DIR_LEFT_LEVEL);
+    }
+    else if (cmd == MOTION_RIGHT)
+    {
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, DIR_RIGHT_LEVEL);
+    }
+}
+
+static void Motor_SetCommand(MotionCommand cmd)
+{
+    if (cmd == MOTION_STOP)
+    {
+        Motor_Stop();
+        return;
+    }
+
+    current_motion = cmd;
+    Motor_SetDirection(cmd);
+    Driver_Enable();
+
+    next_step_edge_cycles = DWT->CYCCNT + current_step_period_cycles;
+}
+static void Motor_Update(void)
+{
+    uint32_t now_cycles = DWT->CYCCNT;
+
+    if (current_motion == MOTION_STOP)
+    {
+        return;
+    }
+
+    if ((int32_t)(now_cycles - next_step_edge_cycles) >= 0)
+    {
+        next_step_edge_cycles += UsToCycles(STEP_EDGE_PERIOD_US);
+
+        step_pin_state ^= 1U;
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3,
+                          step_pin_state ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+        if (step_pin_state)
+        {
+            current_step += (current_motion == MOTION_LEFT) ? -1 : 1;
+        }
+    }
+}
+
+static void ProcessCommandByte(uint8_t cmd)
+{
+    debug_last_cmd = cmd;
+
+    if (cmd == last_applied_motion_cmd)
+    {
+        return;
+    }
+
+    last_applied_motion_cmd = cmd;
+
+    switch (cmd)
+    {
+    case 'C':   // system CW search
+        current_step_period_cycles = UsToCycles(SEARCH_STEP_EDGE_PERIOD_US);
+        Motor_SetCommand(MOTION_RIGHT);   // keep whatever search mapping is already correct
+        break;
+
+    case 'A':   // system CCW search
+        current_step_period_cycles = UsToCycles(SEARCH_STEP_EDGE_PERIOD_US);
+        Motor_SetCommand(MOTION_LEFT);    // keep whatever search mapping is already correct
+        break;
+
+    case 'L':   // locked correction
+        current_step_period_cycles = UsToCycles(LOCK_STEP_EDGE_PERIOD_US);
+        Motor_SetCommand(MOTION_RIGHT);   // swap only locked directions if needed
+        break;
+
+    case 'R':   // locked correction
+        current_step_period_cycles = UsToCycles(LOCK_STEP_EDGE_PERIOD_US);
+        Motor_SetCommand(MOTION_LEFT);    // swap only locked directions if needed
+        break;
+
+    case 'S':
+    case 'X':
+    default:
+        Motor_SetCommand(MOTION_STOP);
+        break;
+    }
+}
+
+static void Uart_ProcessByte(uint8_t b)
+{
+    switch (rx_state)
+    {
+    case RX_WAIT_START:
+        if (b == UART_FRAME_START)
+        {
+            rx_state = RX_WAIT_CMD;
+        }
+        break;
+
+    case RX_WAIT_CMD:
+        rx_cmd = b;
+        rx_state = RX_WAIT_END;
+        break;
+
+    case RX_WAIT_END:
+        if (b == UART_FRAME_END)
+        {
+            ProcessCommandByte(rx_cmd);
+        }
+        rx_state = RX_WAIT_START;
+        break;
+
+    default:
+        rx_state = RX_WAIT_START;
+        break;
+    }
+}
+
+static void Uart_PollRx(void)
+{
+    while (HAL_UART_Receive(&huart2, &rx_byte, 1, 0) == HAL_OK)
+    {
+       Uart_ProcessByte(rx_byte);
+    }
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    if (GPIO_Pin == GPIO_PIN_0)
+    {
+        uint32_t now = HAL_GetTick();
+
+        if ((now - last_button_irq_ms) > BUTTON_DEBOUNCE_MS)
+        {
+            abort_event = 1;
+            last_button_irq_ms = now;
+        }
+    }
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_USART2_UART_Init();
+  /* USER CODE BEGIN 2 */
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  DWT->CYCCNT = 0;
+
+  Motor_Stop();
+  debug_last_cmd = 0;
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+
+
+  /* Temporary motor test */
+ //Motor_SetCommand(MOTION_LEFT);
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+
+	  if (abort_event)
+	  {
+	      abort_event = 0;
+	      HardResetSystem();
+	  }
+
+	      Uart_PollRx();
+	      Motor_Update();
+	      DebugLed_Update();
+
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+  }
+  /* USER CODE END 3 */
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  /** Configure the main internal regulator output voltage
+  */
+  __HAL_RCC_PWR_CLK_ENABLE();
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  /* USER CODE END MX_GPIO_Init_1 */
+
+  /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5|GPIO_PIN_8|GPIO_PIN_9, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : PC0 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PA5 PA8 PA9 */
+  GPIO_InitStruct.Pin = GPIO_PIN_5|GPIO_PIN_8|GPIO_PIN_9;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PB3 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+
+  /* USER CODE END MX_GPIO_Init_2 */
+}
+
+/* USER CODE BEGIN 4 */
+
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */
